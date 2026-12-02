@@ -1,0 +1,1037 @@
+-- Main file for the plugin.
+
+-- Information block for the plugin
+BuildVersion = "1.0.0.1" -- updated by the compiler
+PluginName = "Expert Power Control" -- also names the compiled .qplug file, see plugincompile/*.cmd
+PluginInfo = {
+  Name = "Gude~" .. PluginName .. " v" .. BuildVersion, -- preferred format is "manufacturer~plugin name version"
+  Version = BuildVersion,
+  Id = "740a7de6-f44a-483a-81a6-f0cb666dc098", -- replaced with a new GUID by the first build
+  Author = "Viscon GmbH",
+  Description = "Controls the outlets of a Gude Expert Power Control over HTTP: All On, All Off and single ports.",
+  Manufacturer = "Gude",
+}
+
+-- Shared foundation, kept at top level so every Get* function and the runtime block can see it.
+function merge_into(target, extra)
+  if not extra then
+    return target;
+  end
+  for key, value in pairs(extra) do
+    target[key] = value;
+  end
+  return target;
+end
+
+function clamp(value, min_value, max_value)
+  if value < min_value then
+    return min_value;
+  end
+  if value > max_value then
+    return max_value;
+  end
+  return value;
+end
+
+function trim(value)
+  if value == nil then
+    return "";
+  end
+  return (tostring(value):gsub("^%s*(.-)%s*$", "%1"));
+end
+-- Single source of truth for names, counts and constants.
+-- Included at plugin top level so design-time and runtime code cannot drift apart.
+
+-- Prefix of every Debug Output line, as "[<log_tag>][<kind>] message".
+log_tag = "gude";
+
+-- Property names.
+prop_debug = "Debug Print";
+prop_port_count = "Port Count";
+prop_protocol = "Protocol";
+prop_status_page = "Status Page";
+prop_poll_interval = "Poll Interval (s)";
+prop_step_delay = "Sequence Step Delay (ms)";
+prop_all_off_order = "All Off Order";
+
+-- Property limits and defaults.
+min_port_count = 1;
+max_port_count = 16;
+default_port_count = 8;           -- Expert Power Control 8031
+default_protocol = "http";        -- "https" if HTTP is disabled on the device
+default_status_page = "statusjsn.js"; -- if feedback stays empty, try "status.json"
+default_poll_interval = 5;        -- seconds, 0 = no polling
+default_step_delay_ms = 500;      -- staggers inrush current during All On / All Off
+default_all_off_order = "Reverse"; -- All Off switches N..1, the reverse of the power-up order
+http_timeout = 5;                 -- seconds
+
+-- Control names. port_name and port_power are groups with one element per port.
+ctrl_ip_address = "ip_address";
+ctrl_username = "username";
+ctrl_password = "password";
+ctrl_status = "status";
+ctrl_online = "online";
+ctrl_all_on = "all_on";
+ctrl_all_off = "all_off";
+ctrl_port_name = "port_name";
+ctrl_port_power = "port_power";
+
+main_page_name = "Main";
+
+-- Page order in Q-SYS Designer.
+PageNames = { main_page_name };
+
+function indexed_name(base, index)
+  return base .. " " .. index;
+end
+
+-- Name of element `index` of a control declared with `count`. A control with Count = 1 is one
+-- object named "<base>", not a group.
+function member_name(base, count, index)
+  if count == 1 then
+    return base;
+  end
+  return indexed_name(base, index);
+end
+
+-- Forces a Port Count property value into min_port_count .. max_port_count.
+function normalize_port_count(value)
+  local number = tonumber(value) or default_port_count;
+  return clamp(math.floor(number), min_port_count, max_port_count);
+end
+
+-- Port Count from the design-time property table of a Get* function.
+function port_count_from(props)
+  local entry = props and props[prop_port_count];
+  return normalize_port_count(entry and entry.Value);
+end
+-- Shared layout geometry so every page lines its columns and rows up identically.
+-- Included at plugin top level; consumed by src/layout/*.lua.
+--
+-- Page grid, top to bottom (y in pixels with the default constants):
+--
+--   y = 10   page title       page_title()             title_y()
+--   y = 34   column headers   add_header()             header_y()
+--   y = 54   row 1            place(), place_led()     row_y(1)
+--   y = 76   row 2                                     row_y(2)
+--   ...      every row is row_height + row_gap = 22 px further down
+--
+-- Columns run left to right from x = margin with col_gap between them. Describe them once with
+-- build_columns() and place every control by column and row, so a width change moves every page.
+--
+-- Two kinds of output, matching the two tables of GetControlLayout:
+--   layout    controls, keyed by control name   place_at(), place(), place_led()
+--   graphics  labels and boxes, a list          page_title(), add_header(), label(), group()
+--
+-- Example, a page with one row per input:
+--
+--   if current_page == example_page_name then
+--     local cols = layout_kit.build_columns({
+--       { key = "name",   label = "Name",   width = 120 },
+--       { key = "gain",   label = "Gain",   width = 60 },
+--       { key = "active", label = "Active", width = 40 },
+--     });
+--     layout_kit.page_title(graphics, "Example", cols.right_edge - layout_kit.margin);
+--     layout_kit.add_header(graphics, cols);
+--     for i = 1, input_count do
+--       layout_kit.place(layout, indexed_name("input_name", i), cols.name, i, { Style = "Text" });
+--       layout_kit.place(layout, indexed_name("input_gain", i), cols.gain, i, { Style = "Knob" });
+--       layout_kit.place_led(layout, indexed_name("input_active", i), cols.active, i);
+--     end
+--   end
+--
+-- Control names: a control with Count > 1 is laid out as "<Name> <i>" (see indexed_name). A
+-- control with Count = 1 is laid out as "<Name>" alone.
+
+layout_kit = {};
+
+-- Geometry, in pixels.
+layout_kit.margin = 10;        -- Left edge of the first column and top edge of the page title.
+layout_kit.col_gap = 4;        -- Horizontal space between two columns.
+layout_kit.row_height = 20;    -- Height of a control row, a label() and an LED.
+layout_kit.row_gap = 2;        -- Vertical space between two rows.
+layout_kit.title_height = 18;  -- Height of the page title.
+layout_kit.header_height = 16; -- Height of the column header labels.
+
+-- Colors for layout entries, as { r, g, b } tables (0..255).
+layout_kit.label_color = { 60, 60, 60 };     -- Text of headers and labels.
+layout_kit.readout_color = { 235, 235, 235 }; -- Background of read-only text controls.
+layout_kit.success_color = { 0, 200, 0 };    -- LED or text for a good state.
+layout_kit.failure_color = { 200, 0, 0 };    -- LED or text for a bad state.
+-- Runtime Control.Color needs a hex string, unlike the layout's RGB-table Color fields above.
+layout_kit.success_color_hex = "#00C800";
+layout_kit.failure_color_hex = "#C80000";
+
+--- Y position of the page title.
+---@return number
+function layout_kit.title_y()
+  return layout_kit.margin;
+end
+
+--- Y position of the column header line, below the page title.
+---@return number
+function layout_kit.header_y()
+  return layout_kit.title_y() + layout_kit.title_height + 6;
+end
+
+--- Y position of a control row. Row 1 is the first row below the column headers.
+---@param row_index number 1-based row number.
+---@return number
+function layout_kit.row_y(row_index)
+  local first = layout_kit.header_y() + layout_kit.header_height + 4;
+  return first + (row_index - 1) * (layout_kit.row_height + layout_kit.row_gap);
+end
+
+--- Y position just below the last of `row_count` rows. Use it to place content under a table,
+--- for example a group() or a second block of rows.
+---@param row_count number Number of rows above.
+---@return number
+function layout_kit.rows_bottom(row_count)
+  return layout_kit.row_y(row_count + 1);
+end
+
+--- Copies every field of `opts` into `entry`, overwriting fields of the same name.
+--- All place and label functions use it for their optional `opts` argument.
+---@param entry table Layout or graphics entry.
+---@param opts table|nil Extra fields, for example { Style = "Text", Color = layout_kit.readout_color }.
+---@return table entry
+function layout_kit.apply(entry, opts)
+  return merge_into(entry, opts);
+end
+
+--- Lays out columns left to right, starting at `margin`, with `col_gap` between them.
+---
+--- Returns a table with:
+---   cols[key]        one column: { key, label, x, width }
+---   cols.order       the columns in the order of `defs`, for add_header()
+---   cols.right_edge  x of the right edge of the last column, for title and group widths
+---@param defs table Ordered list of { key = string, label = string|nil, width = number }.
+---@return table cols
+function layout_kit.build_columns(defs)
+  local cols = { order = {} };
+  local x = layout_kit.margin;
+  for _, def in ipairs(defs) do
+    local col = { key = def.key, label = def.label or "", x = x, width = def.width };
+    cols[def.key] = col;
+    table.insert(cols.order, col);
+    x = x + def.width + layout_kit.col_gap;
+  end
+  cols.right_edge = x - layout_kit.col_gap;
+  return cols;
+end
+
+--- Adds the header label of one column at header_y(). Does nothing when the label is empty.
+---@param graphics table The graphics list of GetControlLayout.
+---@param col table One column from build_columns().
+function layout_kit.add_header_label(graphics, col)
+  if col.label == "" then
+    return;
+  end
+  table.insert(graphics, {
+    Type = "Label",
+    Text = col.label,
+    Position = { col.x, layout_kit.header_y() },
+    Size = { col.width, layout_kit.header_height },
+    FontSize = 11,
+    HTextAlign = "Left",
+    Color = layout_kit.label_color,
+  });
+end
+
+--- Adds the header labels of all columns, in column order.
+---@param graphics table The graphics list of GetControlLayout.
+---@param cols table The result of build_columns().
+function layout_kit.add_header(graphics, cols)
+  for _, col in ipairs(cols.order) do
+    layout_kit.add_header_label(graphics, col);
+  end
+end
+
+--- Places a control at an exact position and size. Use it for controls outside the column grid.
+---@param layout table The layout table of GetControlLayout.
+---@param ctrl_name string Control name, for example indexed_name("input_gain", 2).
+---@param x number Left edge.
+---@param y number Top edge.
+---@param width number
+---@param height number
+---@param opts table|nil Extra layout fields, for example Style, PrettyName, Color, HTextAlign.
+---@return table entry The layout entry, to change it further.
+function layout_kit.place_at(layout, ctrl_name, x, y, width, height, opts)
+  local entry = { Position = { x, y }, Size = { width, height } };
+  layout_kit.apply(entry, opts);
+  layout[ctrl_name] = entry;
+  return entry;
+end
+
+--- Places a control in a grid cell. The control fills the column width and row_height.
+---@param layout table The layout table of GetControlLayout.
+---@param ctrl_name string Control name.
+---@param col table One column from build_columns().
+---@param row_index number 1-based row number, see row_y().
+---@param opts table|nil Extra layout fields, see place_at().
+---@return table entry
+function layout_kit.place(layout, ctrl_name, col, row_index, opts)
+  return layout_kit.place_at(layout, ctrl_name, col.x, layout_kit.row_y(row_index),
+    col.width, layout_kit.row_height, opts);
+end
+
+--- Places an LED as a row_height square, centred in a grid cell.
+-- LEDs stretch to an oval if given the full column width, so keep them square and centred.
+---@param layout table The layout table of GetControlLayout.
+---@param ctrl_name string Control name.
+---@param col table One column from build_columns().
+---@param row_index number 1-based row number, see row_y().
+---@param opts table|nil Extra layout fields, for example { Color = layout_kit.success_color }.
+---@return table entry
+function layout_kit.place_led(layout, ctrl_name, col, row_index, opts)
+  local size = layout_kit.row_height;
+  local x = col.x + math.floor((col.width - size) / 2);
+  return layout_kit.place_at(layout, ctrl_name, x, layout_kit.row_y(row_index), size, size, opts);
+end
+
+--- Adds the bold page title at the top left of the page.
+---@param graphics table The graphics list of GetControlLayout.
+---@param text string Title text.
+---@param width number Label width. cols.right_edge - layout_kit.margin spans all columns.
+function layout_kit.page_title(graphics, text, width)
+  table.insert(graphics, {
+    Type = "Label",
+    Text = text,
+    Position = { layout_kit.margin, layout_kit.title_y() },
+    Size = { width, layout_kit.title_height },
+    FontSize = 14,
+    FontStyle = "Bold",
+    HTextAlign = "Left",
+  });
+end
+
+--- Adds a grey group box with a caption and a 1 px border, to frame related controls.
+---@param graphics table The graphics list of GetControlLayout.
+---@param text string Caption.
+---@param x number Left edge.
+---@param y number Top edge.
+---@param width number
+---@param height number
+function layout_kit.group(graphics, text, x, y, width, height)
+  table.insert(graphics, {
+    Type = "GroupBox",
+    Text = text,
+    Position = { x, y },
+    Size = { width, height },
+    Fill = { 222, 222, 222 },
+    StrokeWidth = 1,
+    CornerRadius = 6,
+  });
+end
+
+--- Adds a row_height text label. The text is right-aligned, so the label sits flush against a
+--- control placed to its right. Pass { HTextAlign = "Left" } for free text.
+---@param graphics table The graphics list of GetControlLayout.
+---@param text string Label text.
+---@param x number Left edge.
+---@param y number Top edge, usually row_y(row_index).
+---@param width number
+---@param opts table|nil Extra graphics fields, for example FontStyle, HTextAlign, Size.
+---@return table entry The graphics entry, to change it further.
+function layout_kit.label(graphics, text, x, y, width, opts)
+  local entry = {
+    Type = "Label",
+    Text = text,
+    Position = { x, y },
+    Size = { width, layout_kit.row_height },
+    FontSize = 11,
+    HTextAlign = "Right",
+    Color = layout_kit.label_color,
+  };
+  layout_kit.apply(entry, opts);
+  table.insert(graphics, entry);
+  return entry;
+end
+
+--- Fills a page that has no controls yet with a title and one line of text.
+---@param graphics table The graphics list of GetControlLayout.
+---@param page_name string Title text.
+---@param message string Text below the title.
+function layout_kit.stub_page(graphics, page_name, message)
+  layout_kit.page_title(graphics, page_name, 400);
+  table.insert(graphics, {
+    Type = "Label",
+    Text = message,
+    Position = { layout_kit.margin, layout_kit.header_y() + 10 },
+    Size = { 400, 40 },
+    FontSize = 12,
+    HTextAlign = "Left",
+    Color = layout_kit.label_color,
+  });
+end
+-- Control factories so src/controls/*.lua stay declarative.
+-- Included at plugin top level; consumed inside GetControls.
+
+control_kit = {};
+
+function control_kit.add(ctrls, base, opts)
+  merge_into(base, opts);
+  table.insert(ctrls, base);
+  return base;
+end
+
+function control_kit.text(ctrls, name, count, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Text",
+    TextType = "Text",
+    Count = count,
+    UserPin = true,
+    PinStyle = "Both"
+  }, opts);
+end
+
+function control_kit.readout(ctrls, name, count, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Indicator",
+    IndicatorType = "Text",
+    Count = count,
+    UserPin = true,
+    PinStyle = "Output"
+  }, opts);
+end
+
+function control_kit.led(ctrls, name, count, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Indicator",
+    IndicatorType = "Led",
+    Count = count,
+    UserPin = true,
+    PinStyle = "Output"
+  }, opts);
+end
+
+-- Numeric readouts must be Knobs: ControlType "Indicator"/"Meter" ignores ControlUnit and
+-- forces a dB scale, which clamps real values to -100..+20.
+function control_kit.number(ctrls, name, count, unit, min_value, max_value, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Knob",
+    ControlUnit = unit,
+    Min = min_value,
+    Max = max_value,
+    Count = count,
+    UserPin = true,
+    PinStyle = "Output"
+  }, opts);
+end
+
+function control_kit.knob(ctrls, name, count, unit, min_value, max_value, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Knob",
+    ControlUnit = unit,
+    Min = min_value,
+    Max = max_value,
+    Count = count,
+    UserPin = true,
+    PinStyle = "Both"
+  }, opts);
+end
+
+function control_kit.toggle(ctrls, name, count, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Button",
+    ButtonType = "Toggle",
+    Count = count,
+    UserPin = true,
+    PinStyle = "Both"
+  }, opts);
+end
+
+function control_kit.trigger(ctrls, name, count, opts)
+  return control_kit.add(ctrls, {
+    Name = name,
+    ControlType = "Button",
+    ButtonType = "Trigger",
+    Count = count,
+    UserPin = true,
+    PinStyle = "Input"
+  }, opts);
+end
+
+-- Define the color of the plugin object in the design
+function GetColor(props)
+  return { 102, 102, 102 }
+end
+
+-- The name that will initially display when dragged into a design
+function GetPrettyName(props)
+  return PluginName .. " v" .. PluginInfo.Version
+end
+
+-- Define User configurable Properties of the plugin
+function GetProperties()
+  local props = {}
+  table.insert(props, {
+    Name = prop_port_count,
+    Type = "integer",
+    Min = min_port_count,
+    Max = max_port_count,
+    Value = default_port_count
+  });
+  table.insert(props, {
+    Name = prop_protocol,
+    Type = "enum",
+    Choices = { "http", "https" },
+    Value = default_protocol
+  });
+  table.insert(props, {
+    Name = prop_status_page,
+    Type = "string",
+    Value = default_status_page
+  });
+  table.insert(props, {
+    Name = prop_poll_interval,
+    Type = "integer",
+    Min = 0,
+    Max = 3600,
+    Value = default_poll_interval
+  });
+  table.insert(props, {
+    Name = prop_step_delay,
+    Type = "integer",
+    Min = 0,
+    Max = 10000,
+    Value = default_step_delay_ms
+  });
+  table.insert(props, {
+    Name = prop_all_off_order,
+    Type = "enum",
+    Choices = { "Reverse", "Forward" },
+    Value = default_all_off_order
+  });
+  table.insert(props, {
+    Name = prop_debug,
+    Type = "enum",
+    Choices = { "None", "Tx/Rx", "Tx", "Rx", "Function Calls", "All" },
+    Value = "None"
+  });
+  return props
+end
+
+-- Optional function to update available properties when properties are altered by the user
+function RectifyProperties(props)
+  if props.plugin_show_debug.Value == false then
+    props[prop_debug].IsHidden = true;
+  end
+  return props
+end
+
+-- Optional function to define model if plugin supports more than one model. Uncomment if you have a Property named "Model" and don't define Model in PluginInfo
+-- function GetModel(props)
+--   local model = {}
+--   return model
+-- end
+
+-- Optional function used if plugin has multiple pages
+-- PageNames is defined in src/shared/catalog.lua
+function GetPages(props)
+  local pages = {}
+  for _,value in ipairs(PageNames) do
+    table.insert(pages, {name = value})
+  end
+  return pages
+end
+
+-- Defines the Controls used within the plugin
+function GetControls(props)
+  local ctrls = {}
+    -- Controls of the Main page.
+    local port_count = port_count_from(props);
+    
+    control_kit.text(ctrls, ctrl_ip_address, 1, { PrettyName = "Connection~IP Address" });
+    control_kit.text(ctrls, ctrl_username, 1, { PrettyName = "Connection~Username" });
+    control_kit.text(ctrls, ctrl_password, 1, { PrettyName = "Connection~Password" });
+    control_kit.readout(ctrls, ctrl_status, 1, { PrettyName = "Connection~Status" });
+    control_kit.led(ctrls, ctrl_online, 1, { PrettyName = "Connection~Online" });
+    
+    control_kit.trigger(ctrls, ctrl_all_on, 1, { PrettyName = "Power~All On" });
+    control_kit.trigger(ctrls, ctrl_all_off, 1, { PrettyName = "Power~All Off" });
+    
+    -- One element per port: "port_name 1" .. "port_name N", "port_power 1" .. "port_power N".
+    control_kit.readout(ctrls, ctrl_port_name, port_count, { PrettyName = "Ports~Name" });
+    control_kit.toggle(ctrls, ctrl_port_power, port_count, { PrettyName = "Ports~Power" });
+  return ctrls
+end
+
+--Layout of controls and graphics for the plugin UI to display
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local current_page = PageNames[props["page_index"] and props["page_index"].Value or 1];
+    if current_page == main_page_name then
+      local port_count = port_count_from(props);
+      local cols = layout_kit.build_columns({
+        { key = "label", label = "Connection", width = 70 },
+        { key = "field", width = 180 },
+        { key = "gap", width = 16 },
+        { key = "port", label = "Port", width = 36 },
+        { key = "name", label = "Name", width = 160 },
+        { key = "power", label = "Power", width = 70 },
+      });
+      layout_kit.page_title(graphics, PluginName .. " v" .. PluginInfo.Version,
+        cols.right_edge - layout_kit.margin);
+      layout_kit.add_header(graphics, cols);
+    
+      -- Left block: connection settings, All On / All Off and device feedback.
+      local connection_rows = {
+        { text = "IP Address", name = ctrl_ip_address },
+        { text = "Username", name = ctrl_username },
+        { text = "Password", name = ctrl_password },
+      };
+      for row, entry in ipairs(connection_rows) do
+        layout_kit.label(graphics, entry.text, cols.label.x, layout_kit.row_y(row), cols.label.width);
+        layout_kit.place(layout, entry.name, cols.field, row, { Style = "Text" });
+      end
+    
+      local half_width = math.floor((cols.field.width - layout_kit.col_gap) / 2);
+      layout_kit.place_at(layout, ctrl_all_on, cols.field.x, layout_kit.row_y(4), half_width,
+        layout_kit.row_height, {
+          Style = "Button",
+          ButtonStyle = "Trigger",
+          Legend = "All On",
+          Color = layout_kit.success_color,
+        });
+      layout_kit.place_at(layout, ctrl_all_off, cols.field.x + half_width + layout_kit.col_gap,
+        layout_kit.row_y(4), half_width, layout_kit.row_height, {
+          Style = "Button",
+          ButtonStyle = "Trigger",
+          Legend = "All Off",
+          Color = layout_kit.failure_color,
+        });
+    
+      layout_kit.label(graphics, "Status", cols.label.x, layout_kit.row_y(5), cols.label.width);
+      layout_kit.place(layout, ctrl_status, cols.field, 5,
+        { Style = "Text", Color = layout_kit.readout_color });
+      layout_kit.label(graphics, "Online", cols.label.x, layout_kit.row_y(6), cols.label.width);
+      layout_kit.place_at(layout, ctrl_online, cols.field.x, layout_kit.row_y(6),
+        layout_kit.row_height, layout_kit.row_height, { Style = "Led", Color = layout_kit.success_color });
+    
+      -- Right block: one row per port.
+      for port = 1, port_count do
+        layout_kit.label(graphics, tostring(port), cols.port.x, layout_kit.row_y(port), cols.port.width,
+          { HTextAlign = "Center" });
+        layout_kit.place(layout, member_name(ctrl_port_name, port_count, port), cols.name, port,
+          { Style = "Text", Color = layout_kit.readout_color });
+        layout_kit.place(layout, member_name(ctrl_port_power, port_count, port), cols.power, port, {
+          Style = "Button",
+          ButtonStyle = "Toggle",
+          Legend = "On",
+          Color = layout_kit.success_color,
+        });
+      end
+    end
+  return layout, graphics
+end
+
+-- Optional function to define components used within the plugin
+function GetComponents(props)
+  local components = {}
+  -- table.insert(components,{
+  --   Name = "main_mixer",
+  --   Type = "mixer",
+  --   Properties =   
+  --   {
+  --     ["n_inputs"] = 8,
+  --     ["n_outputs"] = 1,
+  --   }
+  -- })
+  return components
+end
+
+-- Optional function to define pins on the plugin that are not connected to a Control
+function GetPins(props)
+  local pins = {}
+  -- table.insert(pins,{
+  --   Name = "Audio Output",
+  --   Direction = "output",
+  -- })
+  
+  -- table.insert(pins,{
+  --   Name = "Serial Port",
+  --   Direction = "input", -- input for serial ports, output for serial server ports
+  --   Domain = "serial"
+  -- })
+  return pins
+end
+
+-- Optional function to define wiring of components used within the plugin
+function GetWiring(props)
+  local wiring = {}
+  -- table.insert( wiring, { "main_mixer Output 1","Audio Output" } )
+  return wiring
+end
+
+--Start event based logic
+if Controls then
+    log = {};
+    log.level = "None";
+    
+    function log.set_level(level)
+      log.level = level or "None";
+    end
+    
+    function log.enabled(kind)
+      if log.level == "None" then
+        return false;
+      end
+      if log.level == "All" then
+        return true;
+      end
+      if kind == "tx" then
+        return log.level == "Tx" or log.level == "Tx/Rx";
+      end
+      if kind == "rx" then
+        return log.level == "Rx" or log.level == "Tx/Rx";
+      end
+      if kind == "fn" then
+        return log.level == "Function Calls";
+      end
+      return false;
+    end
+    
+    function log.write(kind, message)
+      if not log.enabled(kind) then
+        return;
+      end
+      print("[" .. log_tag .. "][" .. kind .. "] " .. message);
+    end
+    
+    function log.tx(message)
+      log.write("tx", message);
+    end
+    
+    function log.rx(message)
+      log.write("rx", message);
+    end
+    
+    function log.fn(message)
+      log.write("fn", message);
+    end
+    
+    function log.error(message)
+      print("[" .. log_tag .. "][error] " .. message);
+    end
+    -- Category modules register their control bindings here; boot.lua runs them once everything exists.
+    startup = {};
+    startup.hooks = {};
+    
+    function startup.on_ready(hook)
+      table.insert(startup.hooks, hook);
+    end
+    
+    function startup.run()
+      for _, hook in ipairs(startup.hooks) do
+        hook();
+      end
+    end
+    config = {};
+    
+    -- Properties arrives as an array of { Name, Value } in most firmware but keyed by name in some.
+    function config.read_properties()
+      local map = {};
+      if Properties == nil then
+        return map;
+      end
+      for key, entry in pairs(Properties) do
+        if type(entry) ~= "table" then
+          map[key] = entry;
+        elseif entry.Name ~= nil then
+          map[entry.Name] = entry.Value;
+        else
+          map[key] = entry.Value;
+        end
+      end
+      return map;
+    end
+    
+    config.values = config.read_properties();
+    
+    log.set_level(config.values[prop_debug]);
+    -- HTTP client for the Gude Expert Power Control: request queue, polling and port feedback.
+    --
+    -- Request: <protocol>://<ip>/<status page>?components=1[&cmd=1&p=<port>&s=<0|1>]
+    -- The reply lists the state of every output, so each answer, also that of a switch command,
+    -- refreshes the feedback of all ports.
+    --
+    -- One request runs at a time. Port commands, All On / All Off steps and polls wait in a queue, so
+    -- a single-port command during an All On sequence runs after the sequence step in progress.
+    
+    local rapidjson = require("rapidjson");
+    
+    device = {};
+    
+    device.port_count = normalize_port_count(config.values[prop_port_count]);
+    device.protocol = (config.values[prop_protocol] == "https") and "https" or default_protocol;
+    device.status_page = trim(config.values[prop_status_page]):gsub("^/+", "");
+    if device.status_page == "" then
+      device.status_page = default_status_page;
+    end
+    device.poll_time = math.max(0, tonumber(config.values[prop_poll_interval]) or default_poll_interval);
+    device.step_delay = math.max(0, tonumber(config.values[prop_step_delay]) or default_step_delay_ms) / 1000;
+    device.off_reverse = config.values[prop_all_off_order] ~= "Forward";
+    
+    device.queue = {};          -- Jobs waiting to run: { query, delay, on_done }.
+    device.busy = false;        -- A request is in flight, or a step delay is running.
+    device.sequence_active = false; -- An All On / All Off sequence is queued or running.
+    device.known = {};          -- Last state reported by the device, per port (true = on).
+    device.poll_timer = Timer.New(); -- Stored in the module table so the GC keeps it.
+    
+    --- Control of one port, for a group declared with Count = device.port_count.
+    ---@param base string Group name, for example ctrl_port_power.
+    ---@param port number 1-based port number.
+    function device.port_control(base, port)
+      if device.port_count == 1 then
+        return Controls[base];
+      end
+      return Controls[base][port];
+    end
+    
+    --- Shows `message` in the Status control and the Function Calls log.
+    function device.report(message)
+      log.fn(message);
+      Controls[ctrl_status].String = message;
+    end
+    
+    function device.set_online(state)
+      Controls[ctrl_online].Boolean = state;
+    end
+    
+    function device.address()
+      return trim(Controls[ctrl_ip_address].String);
+    end
+    
+    function device.headers()
+      local headers = {};
+      local user = Controls[ctrl_username].String;
+      if user ~= "" then
+        headers["Authorization"] = "Basic " .. Crypto.Base64Encode(user .. ":" .. Controls[ctrl_password].String);
+      end
+      return headers;
+    end
+    
+    --- Copies the output list of a status reply into the port controls.
+    ---@return boolean ok False if the reply is not a status reply.
+    function device.apply_feedback(data)
+      local decoded, obj = pcall(rapidjson.decode, data or "");
+      if not decoded or type(obj) ~= "table" or type(obj.outputs) ~= "table" then
+        return false;
+      end
+      for port, output in ipairs(obj.outputs) do
+        if port > device.port_count then
+          break;
+        end
+        if type(output) == "table" then
+          local on = (output.state == 1);
+          device.known[port] = on;
+          device.port_control(ctrl_port_power, port).Boolean = on;
+          -- A JSON null decodes to a sentinel table, not nil, so test the type.
+          device.port_control(ctrl_port_name, port).String = (type(output.name) == "string") and output.name or "";
+        end
+      end
+      return true;
+    end
+    
+    --- Sends one request. Calls on_done(ok) once; ok is true for HTTP 200.
+    ---@param query string Extra query string, for example "&cmd=1&p=3&s=1", or "" for a status poll.
+    ---@param on_done function
+    function device.request(query, on_done)
+      local address = device.address();
+      if address == "" then
+        device.set_online(false);
+        device.report("No IP address set");
+        on_done(false);
+        return;
+      end
+      local url = string.format("%s://%s/%s?components=1%s", device.protocol, address, device.status_page, query);
+      log.tx(url);
+      HttpClient.Download({
+        Url = url,
+        Headers = device.headers(),
+        Timeout = http_timeout,
+        EventHandler = function(tbl, code, data, err)
+          log.rx(tostring(code) .. " " .. tostring(err or ""));
+          if code == 200 then
+            device.set_online(true);
+            if not device.apply_feedback(data) then
+              log.error("Reply is not a status reply, check the Status Page property");
+            end
+            on_done(true);
+            return;
+          end
+          device.set_online(false);
+          if code == 401 then
+            device.report("Login failed (401), check username and password");
+          else
+            device.report("HTTP error " .. tostring(code) .. " " .. tostring(err or ""));
+          end
+          on_done(false);
+        end,
+      });
+    end
+    
+    --- Runs the next queued job unless a request is in flight.
+    function device.pump()
+      if device.busy then
+        return;
+      end
+      local job = table.remove(device.queue, 1);
+      if job == nil then
+        return;
+      end
+      device.busy = true;
+      device.request(job.query, function(ok)
+        if job.on_done then
+          job.on_done(ok);
+        end
+        local delay = job.delay or 0;
+        if delay > 0 and #device.queue > 0 then
+          Timer.CallAfter(device.release, delay);
+        else
+          device.release();
+        end
+      end);
+    end
+    
+    function device.release()
+      device.busy = false;
+      device.pump();
+    end
+    
+    ---@param job table { query = string, delay = number|nil, on_done = function|nil }. `delay` is the
+    --- pause in seconds after this job, before the next job starts.
+    function device.enqueue(job)
+      table.insert(device.queue, job);
+      device.pump();
+    end
+    
+    --- Reads the state of all ports. Skipped while commands are pending.
+    function device.poll()
+      if device.busy or #device.queue > 0 then
+        return;
+      end
+      device.enqueue({ query = "" });
+    end
+    
+    --- Reads the state of all ports now, queued behind pending commands.
+    function device.refresh()
+      device.enqueue({ query = "" });
+    end
+    
+    --- Puts a port toggle back to the last state the device reported.
+    function device.restore_port(port)
+      device.port_control(ctrl_port_power, port).Boolean = (device.known[port] == true);
+    end
+    
+    --- Switches one port.
+    ---@param port number 1-based port number.
+    ---@param on boolean
+    function device.set_port(port, on)
+      device.report(string.format("Switching port %d %s", port, on and "ON" or "OFF"));
+      device.enqueue({
+        query = string.format("&cmd=1&p=%d&s=%d", port, on and 1 or 0),
+        on_done = function(ok)
+          if not ok then
+            device.restore_port(port);
+          end
+        end,
+      });
+    end
+    
+    --- Switches all ports one after the other, `device.step_delay` apart. All Off follows the
+    --- All Off Order property.
+    ---@param on boolean
+    function device.switch_all(on)
+      if device.sequence_active then
+        device.report("Sequence already running");
+        return;
+      end
+      if device.address() == "" then
+        device.report("No IP address set");
+        return;
+      end
+      device.sequence_active = true;
+    
+      local order = {};
+      for port = 1, device.port_count do
+        table.insert(order, port);
+      end
+      if not on and device.off_reverse then
+        for i = 1, math.floor(#order / 2) do
+          order[i], order[#order - i + 1] = order[#order - i + 1], order[i];
+        end
+      end
+    
+      local label = on and "ON" or "OFF";
+      local failures = 0;
+      for step, port in ipairs(order) do
+        local last = (step == #order);
+        device.enqueue({
+          query = string.format("&cmd=1&p=%d&s=%d", port, on and 1 or 0),
+          delay = last and 0 or device.step_delay,
+          on_done = function(ok)
+            if not ok then
+              failures = failures + 1;
+            end
+            if last then
+              device.sequence_active = false;
+              if failures == 0 then
+                device.report("All ports " .. label);
+              else
+                device.report("All " .. label .. " finished with " .. failures .. " error(s)");
+              end
+            else
+              device.report(string.format("Switched port %d %s", port, label));
+            end
+          end,
+        });
+      end
+    end
+    
+    --- Reads the device state and starts the poll timer.
+    function device.start()
+      device.refresh();
+      if device.poll_time > 0 then
+        device.poll_timer.EventHandler = device.poll;
+        device.poll_timer:Start(device.poll_time);
+      end
+    end
+    -- Runtime logic of the Main page: binds the controls to the device module.
+    startup.on_ready(function()
+      Controls[ctrl_all_on].EventHandler = function()
+        device.switch_all(true);
+      end;
+      Controls[ctrl_all_off].EventHandler = function()
+        device.switch_all(false);
+      end;
+    
+      -- A user or link write to a toggle switches that port. A script write, as in
+      -- device.apply_feedback, does not run this handler.
+      for port = 1, device.port_count do
+        device.port_control(ctrl_port_power, port).EventHandler = function(ctrl)
+          device.set_port(port, ctrl.Boolean);
+        end;
+      end
+    
+      for _, name in ipairs({ ctrl_ip_address, ctrl_username, ctrl_password }) do
+        Controls[name].EventHandler = function()
+          device.refresh();
+        end;
+      end
+    
+      device.start();
+    end);
+    -- Runs last so every module has registered its startup hooks first.
+    startup.run();
+    
+    log.fn(PluginName .. " ready");
+end

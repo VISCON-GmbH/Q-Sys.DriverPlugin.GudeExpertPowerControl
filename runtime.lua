@@ -1,5 +1,6 @@
 --[[ #include "src/runtime/log.lua" ]]
 --[[ #include "src/runtime/startup.lua" ]]
 --[[ #include "src/runtime/config.lua" ]]
+--[[ #include "src/runtime/device.lua" ]]
 --[[ #include "src/runtime/main.lua" ]]
 --[[ #include "src/runtime/boot.lua" ]]

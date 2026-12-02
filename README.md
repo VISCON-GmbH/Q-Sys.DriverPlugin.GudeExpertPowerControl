@@ -1,9 +1,47 @@
 <img src="assets/logo.svg" width="300" height="auto"><br>
-# Viscon Q-SYS plugin template
+# Gude Expert Power Control plugin for Q-SYS
 
-An empty Q-SYS plugin with the Viscon build system. The source is split into small Lua files that
-`plugin.lua` joins with `#include` directives. The build compiles them into one `.qplug` file and
-copies it to the Q-SYS Designer Plugins folder.
+A Q-SYS plugin that switches the outlets of a Gude Expert Power Control (for example the 8031) over
+its HTTP interface. It switches all outlets in sequence or one outlet at a time. The plugin
+uses the Viscon build system. The source is split into small Lua files that `plugin.lua` joins
+with `#include` directives. The build compiles them into one `.qplug` file and copies it to the
+Q-SYS Designer Plugins folder.
+
+## Using the plugin
+
+1. Drag **Gude > Expert Power Control** into the design and set the properties.
+2. Enter the **IP Address** of the device. Enter **Username** and **Password** if the device
+   requires a login.
+3. Press **All On**, **All Off**, or the toggle of one port.
+
+The plugin sends `/<Status Page>?components=1&cmd=1&p=<port>&s=<0|1>`. Every reply lists all
+outputs, so the port toggles and names update after each command and after each poll.
+
+### Properties
+
+| Property | Default | Use |
+| --- | --- | --- |
+| Port Count | 8 | Number of outlets (1 to 16). Sets the number of port controls. |
+| Protocol | http | Set to `https` if HTTP is disabled on the device. |
+| Status Page | statusjsn.js | Set to `status.json` if the port feedback stays empty. |
+| Poll Interval (s) | 5 | Seconds between status polls. 0 turns polling off. |
+| Sequence Step Delay (ms) | 500 | Pause between outlets during All On and All Off. Staggers the inrush current. |
+| All Off Order | Reverse | `Reverse` switches the outlets N to 1. `Forward` switches 1 to N. |
+| Debug Print | None | Level of the Debug Output. Visible when the debug info display is on. |
+
+### Controls
+
+| Control | Type | Use |
+| --- | --- | --- |
+| `ip_address`, `username`, `password` | Text | Connection settings. A change reads the device state. |
+| `status` | Text, read only | Last action or error. |
+| `online` | LED | On after a successful HTTP reply. |
+| `all_on`, `all_off` | Trigger | Switch all outlets in sequence. |
+| `port_power 1` to `port_power N` | Toggle | Switches one outlet. Shows the state the device reports. |
+| `port_name 1` to `port_name N` | Text, read only | Outlet name from the device. |
+
+The plugin sends one request at a time. A port command during an All On or All Off sequence waits
+for the step in progress. If a port command fails, the toggle returns to the last reported state.
 
 ## Prerequisites
 

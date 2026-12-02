@@ -1,0 +1,172 @@
+--[[
+  Gude Expert Power Control 8031 - All On / All Off
+  Q-SYS Text Controller script
+
+  Uses the Gude EPC HTTP interface:
+    /statusjsn.js?components=1&cmd=1&p=<port>&s=<0|1>
+  The reply contains the state of all outputs, so feedback updates after every command.
+]]
+
+local rapidjson = require("rapidjson");
+
+-- ===================== Settings =====================
+local num_ports   = 8;
+local step_delay  = 0.5;             -- seconds between outlets (staggers inrush current)
+local poll_time   = 5;               -- seconds between status polls, 0 = no polling
+local protocol    = "http";          -- "https" if HTTP is disabled on the PDU
+local status_page = "statusjsn.js";  -- if feedback stays empty, try "status.json"
+local off_reverse = true;            -- All Off switches 8 -> 1 (reverse of power-up order)
+local timeout     = 5;               -- HTTP timeout in seconds
+-- ====================================================
+
+-- ===================== Controls =====================
+local all_on     = Controls.AllOn;
+local all_off    = Controls.AllOff;
+local ip_address = Controls.IPAddress;
+local username   = Controls.Username;
+local password   = Controls.Password;
+local status     = Controls.Status;     -- optional
+local online     = Controls.Online;     -- optional
+local port_state = Controls.PortState;  -- optional, count 8
+local port_name  = Controls.PortName;   -- optional, count 8
+-- ====================================================
+
+local busy       = false;
+poll_timer       = Timer.New();
+
+local function log(msg)
+  print("[Gude] " .. msg);
+  if status then status.String = msg; end
+end
+
+local function set_online(state)
+  if online then online.Boolean = state; end
+end
+
+local function get_headers()
+  local headers = {};
+  local user = username and username.String or "";
+  if user ~= "" then
+    local pass = password and password.String or "";
+    headers["Authorization"] = "Basic " .. Crypto.Base64Encode(user .. ":" .. pass);
+  end
+  return headers;
+end
+
+local function build_url(query)
+  return string.format("%s://%s/%s?components=1%s",
+    protocol, ip_address.String, status_page, query or "");
+end
+
+local function update_feedback(data)
+  local obj = rapidjson.decode(data or "");
+  if type(obj) ~= "table" or type(obj.outputs) ~= "table" then return false; end
+  for i, out in ipairs(obj.outputs) do
+    if i > num_ports then break; end
+    if port_state and port_state[i] then
+      port_state[i].Boolean = (out.state == 1);
+    end
+    if port_name and port_name[i] then
+      port_name[i].String = out.name or "";
+    end
+  end
+  return true;
+end
+
+local function send_request(query, on_done)
+  if ip_address.String == "" then
+    log("No IP address set");
+    if on_done then on_done(false); end
+    return;
+  end
+  HttpClient.Download({
+    Url          = build_url(query),
+    Headers      = get_headers(),
+    Timeout      = timeout,
+    EventHandler = function(tbl, code, data, err, headers)
+      local ok = (code == 200);
+      if ok then
+        set_online(true);
+        update_feedback(data);
+      else
+        set_online(false);
+        if code == 401 then
+          log("Login failed (401) - check username/password");
+        else
+          log("HTTP error " .. tostring(code) .. " " .. tostring(err or ""));
+        end
+      end
+      if on_done then on_done(ok); end
+    end,
+  });
+end
+
+local function start_polling()
+  poll_timer:Stop();
+  if poll_time > 0 then poll_timer:Start(poll_time); end
+end
+
+poll_timer.EventHandler = function()
+  if not busy then send_request(""); end
+end;
+
+local function switch_all(state)
+  if busy then
+    log("Sequence already running");
+    return;
+  end
+  if ip_address.String == "" then
+    log("No IP address set");
+    return;
+  end
+
+  busy = true;
+  poll_timer:Stop();
+
+  local order = {};
+  for p = 1, num_ports do order[#order + 1] = p; end
+  if state == 0 and off_reverse then
+    for i = 1, math.floor(#order / 2) do
+      order[i], order[#order - i + 1] = order[#order - i + 1], order[i];
+    end
+  end
+
+  local label    = (state == 1) and "ON" or "OFF";
+  local idx      = 0;
+  local failures = 0;
+
+  local function next_port()
+    idx = idx + 1;
+    if idx > #order then
+      busy = false;
+      if failures == 0 then
+        log("All outlets " .. label);
+      else
+        log("All " .. label .. " finished with " .. failures .. " error(s)");
+      end
+      start_polling();
+      return;
+    end
+    local port = order[idx];
+    log(string.format("Switching outlet %d %s", port, label));
+    send_request(string.format("&cmd=1&p=%d&s=%d", port, state), function(ok)
+      if not ok then failures = failures + 1; end
+      Timer.CallAfter(next_port, step_delay);
+    end);
+  end
+
+  next_port();
+end
+
+-- ===================== Event handlers =====================
+all_on.EventHandler  = function() switch_all(1); end;
+all_off.EventHandler = function() switch_all(0); end;
+
+ip_address.EventHandler = function()
+  send_request("");
+  start_polling();
+end;
+
+-- ===================== Startup =====================
+send_request("");
+start_polling();
