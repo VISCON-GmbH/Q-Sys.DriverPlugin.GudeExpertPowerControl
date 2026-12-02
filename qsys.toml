@@ -1,0 +1,15 @@
+schema = 1
+
+[script]
+name = "Q-Sys.DriverPlugin.GudeExpertPowerControl"
+kind = "plugin"
+entry = "plugin.lua"
+
+[bundle]
+mode = "include"
+include_base = "root"
+
+[plugin]
+info = "info.lua"
+output_name = "{manufacturer} Expert Power Control v{version}"
+remove_stale = ["Gude Expert Power Control v*.qplug"]

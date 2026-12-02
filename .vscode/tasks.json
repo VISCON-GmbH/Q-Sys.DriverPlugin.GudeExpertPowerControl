@@ -1,85 +1,42 @@
 {
-    // See https://go.microsoft.com/fwlink/?LinkId=733558
-    // for the documentation about the tasks.json format
-    "version": "2.0.0",
-    "tasks": [
-        {
-            "label": "Compile QSD Plugin",
-            "type": "shell",
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            },
-            "command": "echo Update QSD Plugin",
-            "windows": {
-                "command": ".\\plugincompile\\copy_plugin.cmd \"${workspaceFolder}\" \"${workspaceFolderBasename}\"",
-                "options": {
-                    "shell": {
-                        "executable": "cmd.exe",
-                        "args": [ "/c"  ]
-                    }
-                }
-            },
-            "presentation": {
-                "reveal": "always"
-            },
-            "problemMatcher": [],
-            "dependsOn": [ "--" ]
-        },
-        {
-            "label": "--",
-            "type": "shell",
-            "group": "build",
-            "command": "echo Compile Plugin",
-            "windows": {
-                "command": ".\\plugincompile\\compile_plugin_named.cmd \"${workspaceFolder}\" \"${workspaceFolder}\\plugin.lua\"",
-                "options": {
-                    "shell": {
-                        "executable": "cmd.exe",
-                        "args": [ "/c"  ]
-                    }
-                }
-            },
-            "presentation": {
-                "reveal": "always"
-            },
-            "problemMatcher": [],
-            "dependsOn": [ "-" ]
-        },
-        {
-            "label": "-",
-            "type": "shell",
-            "group": "build",
-            "command": "echo Version",
-            "windows": {
-                "command": "sh .\\plugincompile\\compile_plugin.sh ${input:ver_inc}",
-                "options": {
-                    "shell": {
-                        "executable": "cmd.exe",
-                        "args": [ "/c"  ]
-                    }
-                }
-            },
-            "presentation": {
-                "reveal": "always"
-            },
-            "problemMatcher": []
-        },
-    ],
-    "inputs": [
-        {
-            "id": "ver_inc",
-            "description": "Version Inc:",
-            "type": "pickString",
-            "options": [
-                "ver_maj",
-                "ver_min",
-                "ver_fix",
-                "ver_dev",
-                "ver_none",
-                "CANCEL"
-            ],
-            "default": "ver_dev"
-        },
-    ]
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "qlive: build plugin",
+      "type": "shell",
+      "command": "qlive build",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "qlive: bump version and install",
+      "type": "shell",
+      "command": "qlive version bump ${input:part} && qlive install",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "qlive: watch",
+      "type": "shell",
+      "command": "qlive watch",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "qlive: check",
+      "type": "shell",
+      "command": "qlive check",
+      "group": "test",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "part",
+      "description": "Part of BuildVersion to increment",
+      "type": "pickString",
+      "options": ["dev", "fix", "minor", "major", "none"],
+      "default": "dev"
+    }
+  ]
 }

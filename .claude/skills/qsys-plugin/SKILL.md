@@ -1,6 +1,6 @@
 ---
 name: qsys-plugin
-description: Writing or debugging Q-SYS `.qplug` plugin code. Covers the two-phase load model, GetControls/GetControlLayout schemas, control value semantics, graphics, run-time styling, and the Q-SYS Lua extension globals (Timer, HttpClient, TcpSocket, Crypto, Component, rapidjson, EzSVG and the rest). Use when editing a .qplug file, designing a plugin's controls or layout, or answering "how does Q-SYS behave here".
+description: Writing or debugging Q-SYS `.qplug` plugin code. Covers the two-phase load model, GetControls/GetControlLayout schemas, control value semantics, graphics, run-time styling, and the Q-SYS Lua extension globals (Timer, HttpClient, TcpSocket, Crypto, Component, rapidjson, EzSVG and the rest). Also covers the qlive build: `#include` files bundled by `qlive build`, `qlive check`, `qlive version` and `qlive install`. Use when editing a .qplug file or the plugin's Lua sources, designing a plugin's controls or layout, building or installing the plugin, or answering "how does Q-SYS behave here".
 metadata:
   verified-against: Q-SYS Designer, emulation mode, September 2026
 ---
@@ -212,9 +212,41 @@ QSC's own documentation is the fallback for anything neither file covers:
 Q-SYS Developer Help for `GetControlLayout` and the reserved functions, and
 Q-SYS Help for the Lua extension pages.
 
+## Building with qlive
+
+The plugin is built with Q-Live (`qlive`), not with QSC's PLUGCC. Do not add
+PLUGCC build scripts or call `PLUGCC.exe`.
+
+`qsys.toml` sets `kind = "plugin"`, `[bundle] mode = "include"` and
+`include_base = "root"`. `qlive build` starts at `plugin.lua` and replaces each
+`--[[ #include "path" ]]` line with the text of the file, as PLUGCC did. The
+path is relative to the folder of `plugin.lua`. The `.qplug` goes to `dist/`.
+
+- Included files share one scope. A global defined in one file is visible in
+  every file included after it, so the order of the `#include` lines matters.
+- A new file needs its own `#include` line at the place where its code must
+  run. Fragments such as `controls.lua` are included inside a function body
+  (`GetControls`); keep new fragments there too.
+- `info.lua` holds `BuildVersion` and `PluginInfo`. `qlive version bump` edits
+  `BuildVersion`; keep it a plain string literal.
+- `[plugin] output_name` in `qsys.toml` names the `.qplug` file.
+
+| Task | Command |
+| --- | --- |
+| Build into `dist/` | `qlive build` |
+| Rebuild on save | `qlive watch` |
+| Syntax and lints | `qlive check` (syntax errors are errors for plugins: Designer does not list a plugin that does not parse) |
+| Format | `qlive fmt`, `qlive fmt --check` |
+| Version | `qlive version show`, `qlive version bump major\|minor\|fix\|dev` |
+| Install into Designer | `qlive install` |
+
+For `Id = "<guid>"`, `qlive build` writes a new GUID
+into `info.lua`. Never reuse the `Id` of another plugin.
+
 ## Testing a plugin
 
-Install into the plugins folder, then reload Designer:
+`qlive install` builds the plugin and copies it into a subfolder of the
+Designer plugins folder. Then reload Designer:
 
 - Windows: `Documents\QSC\Q-Sys Designer\Plugins\`
 - macOS: `~/Documents/QSC/Q-Sys Designer/Plugins/`

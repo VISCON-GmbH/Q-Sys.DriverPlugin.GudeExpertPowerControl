@@ -1,2 +1,8 @@
 .VSCodeCounter
 key.txt
+
+# qlive
+dist/
+.qsys/*
+!.qsys/types/
+qsys.local.toml

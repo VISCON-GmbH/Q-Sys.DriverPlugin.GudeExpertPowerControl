@@ -45,17 +45,17 @@ for the step in progress. If a port command fails, the toggle returns to the las
 
 ## Prerequisites
 
-- Windows with Visual Studio Code. The build tasks are defined for Windows only.
-- A POSIX `sh` on `PATH`, for example from Git for Windows. The version script uses `sh`, `grep`,
-  `cut`, `sed` and `unix2dos`.
+- Q-Live (`qlive`) on `PATH`, to build the plugin. Visual Studio Code is optional: its tasks run
+  the `qlive` commands.
 - Q-SYS Designer, to load and test the compiled plugin.
 
 ## Starting a new plugin
 
 1. Copy this folder and rename it. The folder name becomes the subfolder in
-   `Documents\QSC\Q-Sys Designer\Plugins\`.
-2. In [info.lua](info.lua), set `PluginName`, `Author` and `Description`. Keep `Id = "<guid>"`: the
-   first build replaces it with a new GUID.
+   `Documents\QSC\Q-Sys Designer\Plugins\`. Set the same name in `name` of [qsys.toml](qsys.toml).
+2. In [info.lua](info.lua), set `PluginName`, `Author` and `Description`. In
+   [qsys.toml](qsys.toml), set the plugin name in `output_name` and `remove_stale`. Keep
+   `Id = "<guid>"`: the first build replaces it with a new GUID.
 3. In [catalog.lua](src/shared/catalog.lua), set `log_tag`, the prefix of every Debug Output line.
 4. Build the plugin (see below) and commit `info.lua` with the generated `Id`.
 
@@ -64,32 +64,27 @@ for the step in progress. If a port command fails, the toggle returns to the las
 
 ## Building the plugin
 
-1. Open the plugin folder in Visual Studio Code.
-2. Run **Terminal > Run Build Task** (default shortcut **Ctrl+Shift+B**).
-3. Select a version increment. The default is `ver_dev`.
-4. Wait for the three build steps to finish.
-5. In Q-SYS Designer, reload the plugin in the design.
+The plugin is built with Q-Live (`qlive`). [qsys.toml](qsys.toml) holds the build settings.
 
-The build task **Compile QSD Plugin** runs three steps in sequence:
+| Task | Command | VS Code task |
+| --- | --- | --- |
+| Build `dist/Gude Expert Power Control v<BuildVersion>.qplug` | `qlive build` | **qlive: build plugin** (**Ctrl+Shift+B**) |
+| Raise `BuildVersion`, build, and copy the build into `Documents\QSC\Q-Sys Designer\Plugins\Q-Sys.DriverPlugin.GudeExpertPowerControl\` | `qlive version bump <part>`, then `qlive install` | **qlive: bump version and install** |
+| Rebuild on every save | `qlive watch` | **qlive: watch** |
+| Check the syntax and the lints | `qlive check` | **qlive: check** |
 
-| Step | Task label | Script | Result |
-| --- | --- | --- | --- |
-| 1 | `-` | `plugincompile/compile_plugin.sh <increment>` | Updates `BuildVersion` in `info.lua`. Generates a plugin ID when `Id` is `<guid>`. |
-| 2 | `--` | `plugincompile/compile_plugin_named.cmd` | Resolves all `#include` directives from `plugin.lua` and writes `<Manufacturer> <PluginName> v<BuildVersion>.qplug` to the plugin folder. |
-| 3 | `Compile QSD Plugin` | `plugincompile/copy_plugin.cmd` | Deletes older builds from `Documents\QSC\Q-Sys Designer\Plugins\<plugin folder>\` and copies the new build there. |
-
-### Version increments
+`qlive install` also deletes older builds of the plugin from that folder. Then reload the plugin in
+Q-SYS Designer. A build replaces `Id = "<guid>"` in [info.lua](info.lua) with a new GUID.
 
 `BuildVersion` has four numbers: `MAJOR.MINOR.FIX.DEV`.
 
-| Increment | Effect | Example from `1.1.0.1` |
+| Part | Effect | Example from `1.1.0.1` |
 | --- | --- | --- |
-| `ver_maj` | Major change. Resets the other numbers. | `2.0.0.0` |
-| `ver_min` | Minor change. Resets FIX and DEV. | `1.2.0.0` |
-| `ver_fix` | Bug fix. Resets DEV. | `1.1.1.0` |
-| `ver_dev` | Development build. | `1.1.0.2` |
-| `ver_none` | No change. | `1.1.0.1` |
-| `CANCEL` | Stops the build. | — |
+| `major` | Major change. Resets the other numbers. | `2.0.0.0` |
+| `minor` | Minor change. Resets FIX and DEV. | `1.2.0.0` |
+| `fix` | Bug fix. Resets DEV. | `1.1.1.0` |
+| `dev` | Development build. | `1.1.0.2` |
+| `none` | No change. | `1.1.0.1` |
 
 ## Plugin structure
 
@@ -107,9 +102,9 @@ tables and functions.
 
 ### Include model
 
-PLUGCC replaces each `--[[ #include "path" ]]` line with the content of the file. Paths are relative
-to the plugin folder. An include is plain text substitution, so the included file runs in the scope
-of the include line:
+`qlive build` replaces each `--[[ #include "path" ]]` line with the content of the file. Paths are
+relative to the plugin folder. An include is plain text substitution, so the included file runs in
+the scope of the include line:
 
 - `properties.lua` sees the local `props` of `GetProperties`.
 - A file in `src/controls/` sees `ctrls` and `props` of `GetControls`.
@@ -207,7 +202,7 @@ src/shared/             Code shared by design time and runtime
 src/controls/           Control declarations per page
 src/layout/             UI layout per page
 src/runtime/            Runtime logic
-plugincompile/          Build tools (PLUGCC compiler and scripts)
+qsys.toml               qlive build settings
 EzSVG.md                EzSVG reference
 .claude/skills/         Claude Code skills for Q-SYS plugin work and documentation
 ```
